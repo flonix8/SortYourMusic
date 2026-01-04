@@ -255,7 +255,6 @@
 
 <script>
 "use strict";
-var accessToken = null;
 var curUserID = null;
 var curPlaylist = null;
 var albumDates = {};
@@ -303,27 +302,80 @@ function info(msg) {
     $("#info").text(msg);
 }
 
-function authorizeUser() {
-    var scopes = 'playlist-read-private playlist-modify-private playlist-modify-public';
-
-    var url = 'https://accounts.spotify.com/authorize?client_id=' + SPOTIFY_CLIENT_ID +
-        '&response_type=token' +
-        '&scope=' + encodeURIComponent(scopes) +
-        '&redirect_uri=' + encodeURIComponent(SPOTIFY_REDIRECT_URI);
-    document.location = url;
+function generateRandomString(length) {
+  const possible = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+  const values = crypto.getRandomValues(new Uint8Array(length));
+  return values.reduce((acc, x) => acc + possible[x % possible.length], "");
 }
 
-function parseArgs() {
-    var hash = location.hash.replace(/#/g, '');
-    var all = hash.split('&');
-    var args = {};
-    _.each(all, function(keyvalue) {
-        var kv = keyvalue.split('=');
-        var key = kv[0];
-        var val = kv[1];
-        args[key] = val;
-    });
-    return args;
+async function sha256(plain) {
+  const encoder = new TextEncoder()
+  const data = encoder.encode(plain)
+  return window.crypto.subtle.digest('SHA-256', data)
+}
+
+function base64encode(input) {
+  return btoa(String.fromCharCode(...new Uint8Array(input)))
+    .replace(/=/g, '')
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_');
+}
+
+async function authorizeUser() {
+    const scope = 'playlist-read-private playlist-modify-private playlist-modify-public';
+
+    const authUrl = new URL("https://accounts.spotify.com/authorize")
+
+    const codeVerifier  = generateRandomString(64);
+    const hashed = await sha256(codeVerifier)
+    const codeChallenge = base64encode(hashed);
+
+    window.localStorage.setItem('code_verifier', codeVerifier);
+
+    const params =  {
+        response_type: 'code',
+        client_id: SPOTIFY_CLIENT_ID,
+        scope,
+        code_challenge_method: 'S256',
+        code_challenge: codeChallenge,
+        redirect_uri: SPOTIFY_REDIRECT_URI,
+    }
+
+    authUrl.search = new URLSearchParams(params).toString();
+    window.location.href = authUrl.toString();
+}
+
+async function getAccessToken(authorizationCode) {
+    const codeVerifier = localStorage.getItem('code_verifier');
+
+    const tokenUrl = new URL("https://accounts.spotify.com/api/token");
+
+    const params = {
+        client_id: SPOTIFY_CLIENT_ID,
+        grant_type: 'authorization_code',
+        code: authorizationCode,
+        redirect_uri: SPOTIFY_REDIRECT_URI,
+        code_verifier: codeVerifier,
+    };
+
+    const payload = {
+        method: 'POST',
+        headers: {
+            'Content-Type': 'application/x-www-form-urlencoded',
+        },
+        body: new URLSearchParams(params),
+    }
+
+    const body = await fetch(tokenUrl, payload);
+    const response = await body.json();
+
+    localStorage.setItem('access_token', response.access_token);
+}
+
+function makeAuthHeader() {
+    return {
+        'Authorization': 'Bearer ' + localStorage.getItem('access_token')
+    };
 }
 
 function callSpotify(type, url, json, callback) {
@@ -332,7 +384,7 @@ function callSpotify(type, url, json, callback) {
         data: JSON.stringify(json),
         dataType: 'json',
         headers: {
-            'Authorization': 'Bearer ' + accessToken,
+            ...makeAuthHeader(),
             'Content-Type': 'application/json'
         },
         success: function(r) {
@@ -358,7 +410,7 @@ function callSpotifyQ(type, url, json) {
             data: JSON.stringify(json),
             dataType: 'json',
             headers: {
-                'Authorization': 'Bearer ' + accessToken,
+                ...makeAuthHeader(),
                 'Content-Type': 'application/json'
             },
             beforeSend : function () {
@@ -386,7 +438,7 @@ function getSpotify(url, data, callback) {
         dataType: 'json',
         data: data,
         headers: {
-            'Authorization': 'Bearer ' + accessToken
+            ...makeAuthHeader()
         },
         success: function(r) {
             callback(r);
@@ -403,7 +455,7 @@ function getSpotifyQ(url, data) {
             dataType: 'json',
             data: data,
             headers: {
-                'Authorization': 'Bearer ' + accessToken
+                ...makeAuthHeader()
             },
             beforeSend : function () {
                 // console.log("GET: " + this.url);
@@ -1022,26 +1074,27 @@ $(document).ready(
 
     function() {
         songTable = initTable();
-        var args = parseArgs();
+        const searchParams = new URLSearchParams(window.location.search);
 
-
-        if ('error' in args) {
-            error("Sorry, I can't read your playlists from Spotify without authorization");
+        if (searchParams.has('error')) {
+            error(`Sorry, I can't read your playlists from Spotify without authorization. Error message: ${searchParams.get('error')}`);
             $("#go").show();
             $("#go").on('click', function() {
                 authorizeUser();
             });
-        } else if ('access_token' in args) {
-            accessToken = args['access_token'];
-            $(".worker").hide();
-            fetchCurrentUserProfile(function(user) {
-                if (user) {
-                    curUserID = user.id;
-                    $("#who").text(user.id);
-                    loadPlaylists(user.id);
-                } else {
-                    error("Trouble getting the user profile");
-                }
+        } else if (searchParams.has('code')) {
+            const authorizationCode = searchParams.get('code');
+            getAccessToken(authorizationCode).then(function() {
+                $(".worker").hide();
+                fetchCurrentUserProfile(function(user) {
+                    if (user) {
+                        curUserID = user.id;
+                        $("#who").text(user.id);
+                        loadPlaylists(user.id);
+                    } else {
+                        error("Trouble getting the user profile");
+                    }
+                });
             });
         } else {
             $("#go").show();
