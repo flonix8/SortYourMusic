@@ -348,15 +348,31 @@ async function authorizeUser() {
 async function getAccessToken(authorizationCode) {
     const codeVerifier = localStorage.getItem('code_verifier');
 
-    const tokenUrl = new URL("https://accounts.spotify.com/api/token");
-
-    const params = {
+    const authCodeParams = {
         client_id: SPOTIFY_CLIENT_ID,
         grant_type: 'authorization_code',
         code: authorizationCode,
         redirect_uri: SPOTIFY_REDIRECT_URI,
         code_verifier: codeVerifier,
     };
+
+    await retrieveToken(authCodeParams);
+}
+
+async function refreshToken() {
+    const refreshToken = localStorage.getItem('refresh_token');
+    
+    const refreshParams = {
+        grant_type: 'refresh_token',
+        refresh_token: refreshToken,
+        client_id: SPOTIFY_CLIENT_ID
+    };
+    
+    await retrieveToken(refreshParams)
+}
+
+async function retrieveToken(params) {
+    const tokenUrl = new URL("https://accounts.spotify.com/api/token");
 
     const payload = {
         method: 'POST',
@@ -369,38 +385,23 @@ async function getAccessToken(authorizationCode) {
     const body = await fetch(tokenUrl, payload);
     const response = await body.json();
 
-    localStorage.setItem('access_token', response.access_token);
+    localStorage.setItem('access_token', response['access_token']);
+    localStorage.setItem('access_token_expiry_time', new Date().valueOf() + (response['expires_in'] * 1000));
+    if (response.refresh_token) {
+        localStorage.setItem('refresh_token', response['refresh_token']);
+    }
+}
+
+function isAccessTokenExpired() {
+    const expiry_time = localStorage.getItem('access_token_expiry_time');
+    const now = new Date().valueOf();
+    return now - expiry_time > 0;
 }
 
 function makeAuthHeader() {
     return {
         'Authorization': 'Bearer ' + localStorage.getItem('access_token')
     };
-}
-
-function callSpotify(type, url, json, callback) {
-    $.ajax(url, {
-        type: type,
-        data: JSON.stringify(json),
-        dataType: 'json',
-        headers: {
-            ...makeAuthHeader(),
-            'Content-Type': 'application/json'
-        },
-        success: function(r) {
-            callback(true, r);
-        },
-        error: function(r) {
-            // 2XX status codes are good, but some have no
-            // response data which triggers the error handler
-            // convert it to goodness.
-            if (r.status >= 200 && r.status < 300) {
-                callback(true, r);
-            } else {
-                callback(false, r);
-            }
-        }
-    });
 }
 
 function callSpotifyQ(type, url, json) {
@@ -427,6 +428,9 @@ function callSpotifyQ(type, url, json) {
                     resolve(undefined);
                 } else {
                     reject(textStatus);
+                    localStorage.removeItem('access_token');
+                    alert('Authentication error. Please re-login.');
+                    window.location.href = '/';
                 }
             }
         });  
@@ -1070,38 +1074,60 @@ function initTable() {
     return table;
 }
 
+function initView() {
+    $(".worker").hide();
+    fetchCurrentUserProfile(function(user) {
+        if (user) {
+            curUserID = user.id;
+            $("#who").text(user.id);
+            loadPlaylists(user.id);
+        } else {
+            error("Trouble getting the user profile");
+        }
+    });
+}
+
 $(document).ready(
 
     function() {
         songTable = initTable();
         const searchParams = new URLSearchParams(window.location.search);
 
-        if (searchParams.has('error')) {
-            error(`Sorry, I can't read your playlists from Spotify without authorization. Error message: ${searchParams.get('error')}`);
-            $("#go").show();
-            $("#go").on('click', function() {
-                authorizeUser();
-            });
-        } else if (searchParams.has('code')) {
-            const authorizationCode = searchParams.get('code');
-            getAccessToken(authorizationCode).then(function() {
-                $(".worker").hide();
-                fetchCurrentUserProfile(function(user) {
-                    if (user) {
-                        curUserID = user.id;
-                        $("#who").text(user.id);
-                        loadPlaylists(user.id);
-                    } else {
-                        error("Trouble getting the user profile");
-                    }
+        // Case 1: No existing token, no code in params -> do nothing (user needs to click)
+        // Case 2: No existing token, code in params -> get access token and redirect to / with set token
+        // Case 3: Existing token -> do nothing 
+
+        const access_token = localStorage.getItem('access_token');
+
+        if (access_token !== null) {
+            // check if expired
+            if (!isAccessTokenExpired()) {
+                initView;
+            } else {
+                refreshToken().then(() => {
+                    // load normally
                 });
-            });
+            }
         } else {
-            $("#go").show();
-            $("#go").on('click', function() {
-                authorizeUser();
-            });
+            if (searchParams.has('error')) {
+                error(`Sorry, I can't read your playlists from Spotify without authorization. Error message: ${searchParams.get('error')}`);
+                $("#go").show();
+                $("#go").on('click', function() {
+                    authorizeUser();
+                });
+            } else if (searchParams.has('code')) {
+                const authorizationCode = searchParams.get('code');
+                getAccessToken(authorizationCode).then(function() {
+                    
+                });
+            } else {
+                $("#go").show();
+                $("#go").on('click', function() {
+                    authorizeUser();
+                });
+            }
         }
+
 
         $("#save,#dropSave").on('click', function() {
             info("saving ...")
